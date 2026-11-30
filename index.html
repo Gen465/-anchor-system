@@ -180,6 +180,8 @@ body {
 .toggle-sw.denied { background: #f87171; }
 
 /* ── Sync status ── */
+.saved-ind { text-transform:none; letter-spacing:0; font-size:11px; font-weight:400; color:#22c55e; margin-left:8px; opacity:0; transition:opacity .4s; }
+.saved-ind.show { opacity:1; }
 .sync-status { font-size: 11px; margin-top: 6px; text-align: right; }
 .sync-status.ok    { color: #22c55e; }
 .sync-status.error { color: #f97316; }
@@ -395,6 +397,7 @@ let notes     = JSON.parse(localStorage.getItem('notes'))     ?? {};
 let skipped   = JSON.parse(localStorage.getItem('skipped'))   ?? {};
 let startDate = localStorage.getItem('startDate')             ?? null;
 let syncKey   = localStorage.getItem('syncKey')               ?? null;
+const SHOW_EATING_WELL = false; // tracker hidden; its data (journal[day].ateWell) is kept
 let syncStatus = 'idle'; // 'idle' | 'busy' | 'ok' | 'error'
 let journal    = JSON.parse(localStorage.getItem('journal'))    ?? {};
 let alignment  = JSON.parse(localStorage.getItem('alignment'))  ?? {};
@@ -409,7 +412,7 @@ let modalTrackCompletion = false;
 let modalHidePlanIfEmpty = false;
 
 // ─── Persistence ──────────────────────────────────────────────────────────────
-function save() {
+function persistLocal() {
   localStorage.setItem('anchors',   JSON.stringify(anchors));
   localStorage.setItem('scorecard', JSON.stringify(scorecard));
   localStorage.setItem('notified',  JSON.stringify(notified));
@@ -421,11 +424,27 @@ function save() {
   localStorage.setItem('tasks',      JSON.stringify(tasks));
   if (startDate) localStorage.setItem('startDate', startDate);
   else           localStorage.removeItem('startDate');
-  if (syncKey) pushToSupabase();
 }
+// Local write is immediate; the cloud push is debounced (~1 s) and never runs
+// before the first pull of a session has finished.
+let pushTimer = null, pullDone = !syncKey, pushing = false, pushAgain = false;
+function schedulePush() {
+  if (!syncKey) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushToSupabase, 1000);
+}
+function flushPush() {
+  if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; pushToSupabase(); }
+}
+function save() { persistLocal(); schedulePush(); }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushPush(); });
+window.addEventListener('pagehide', flushPush);
 
 async function pushToSupabase() {
-  if (!syncKey) return;
+  pushTimer = null;
+  if (!syncKey || !pullDone) return;
+  if (pushing) { pushAgain = true; return; }
+  pushing = true;
   syncStatus = 'busy';
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/anchor_data`, {
@@ -446,11 +465,14 @@ async function pushToSupabase() {
   } catch(e) {
     syncStatus = 'error';
   }
+  pushing = false;
+  if (pushAgain) { pushAgain = false; schedulePush(); }
   if (view === 'setup') renderSetup();
 }
 
 async function pullFromSupabase() {
   if (!syncKey) return;
+  pullDone = false;
   syncStatus = 'busy';
   try {
     const res = await fetch(
@@ -484,10 +506,11 @@ async function pullFromSupabase() {
         // run migrations on fresh data, push back if anything changed
         if (runMigrations()) {
           localStorage.setItem('anchors', JSON.stringify(anchors));
-          pushToSupabase();
+          schedulePush();
         }
       }
       syncStatus = 'ok';
+      pullDone = true;
     } else {
       syncStatus = 'error';
     }
@@ -511,17 +534,24 @@ function parseDayKey(dk) {
   return new Date(y, m-1, d);
 }
 function toMin(t)   { const [h,m]=t.split(':').map(Number); return h*60+m; }
-function nowMin()   { const n=new Date(); return n.getHours()*60+n.getMinutes(); }
+function nowMin()   { const n=appNow(); return n.getHours()*60+n.getMinutes(); }
 function nowStr()   { const n=new Date(); return `${pad(n.getHours())}:${pad(n.getMinutes())}`; }
 function pad(n)     { return String(n).padStart(2,'0'); }
-function dayKey(d=new Date()) { return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`; }
-function dayOfWeek(d=new Date()) { return d.getDay(); }
+// Day boundary: "today" rolls over at this time (default 04:00), so 00:30 still
+// belongs to the evening before. appNow() is the clock shifted back by it.
+function getBoundary() { return localStorage.getItem('anchor_dayBoundary') || '04:00'; }
+function appNow() { return new Date(Date.now() - toMin(getBoundary())*60000); }
+function todayDate() { const d=appNow(); d.setHours(0,0,0,0); return d; }
+function dayKey(d=appNow()) { return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`; }
+function dayOfWeek(d=appNow()) { return d.getDay(); }
+// Sort day keys (YYYY-M-D, not zero-padded) chronologically, newest first.
+function sortDaysDesc(keys) { return keys.sort((a,b)=>parseDayKey(b)-parseDayKey(a)); }
 function fmtDate(d) { return d.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'}); }
 function getMondayOf(date) {
   const d=new Date(date), dow=d.getDay(), diff=dow===0?-6:1-dow;
   d.setDate(d.getDate()+diff); d.setHours(0,0,0,0); return d;
 }
-function tomorrowDate() { const d=new Date(); d.setDate(d.getDate()+1); return d; }
+function tomorrowDate() { const d=appNow(); d.setDate(d.getDate()+1); return d; }
 function tomorrowKey()  { return dayKey(tomorrowDate()); }
 function tomorrowDOW()  { return dayOfWeek(tomorrowDate()); }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
@@ -530,7 +560,7 @@ function uid() { return Date.now().toString(36) + Math.random().toString(36).sli
 // Shared source of truth for weekly-target progress — used by the Today card,
 // Stats, and the calendar's weekly column, so all three always agree.
 function getWeekTargetStatus(anchor, weekMonday) {
-  const today=new Date(); today.setHours(0,0,0,0);
+  const today=todayDate();
   const weekEnd=new Date(weekMonday); weekEnd.setDate(weekMonday.getDate()+6);
   const startD=startDate?new Date(startDate.replace(/-/g,'/')):null;
   let available=0, done=0;
@@ -549,11 +579,11 @@ function getWeekTargetStatus(anchor, weekMonday) {
 function getWeekCount(anchorId) {
   const anchor=anchors.find(a=>a.id===anchorId);
   if (!anchor) return 0;
-  return getWeekTargetStatus(anchor, getMondayOf(new Date())).done;
+  return getWeekTargetStatus(anchor, getMondayOf(appNow())).done;
 }
 
 function getAteWellWeekCount() {
-  const today=new Date(); today.setHours(0,0,0,0);
+  const today=todayDate();
   const mon=getMondayOf(today);
   let done=0, total=0;
   for (let d=new Date(mon); d<=today; d.setDate(d.getDate()+1)) {
@@ -565,23 +595,13 @@ function getAteWellWeekCount() {
 
 function getEffectiveTarget(anchor) {
   if (!anchor.weeklyTarget) return null;
-  return getWeekTargetStatus(anchor, getMondayOf(new Date())).target;
+  return getWeekTargetStatus(anchor, getMondayOf(appNow())).target;
 }
 
-// Migrations — idempotent, run on every init and after every Supabase pull
-function runMigrations() {
-  let changed=false;
-  const hasRunning=anchors.some(a=>!a.deletedAt&&a.name.toLowerCase().includes('run'));
-  if (!hasRunning) {
-    anchors.push({id:uid(),name:'Running',mvs:'20 min easy run counts. Walk breaks fine.',schedules:[{days:[1,3,5],time:'19:00'}],weeklyTarget:3});
-    changed=true;
-  }
-  anchors.forEach(a=>{
-    if(!a.deletedAt&&a.name.toLowerCase()==='gym'&&!a.weeklyTarget){ a.weeklyTarget=5; changed=true; }
-    if(!a.deletedAt&&a.name.toLowerCase().includes('social')&&!a.weeklyTarget){ a.weeklyTarget=4; changed=true; }
-  });
-  return changed;
-}
+// Migrations — idempotent, run on every init and after every Supabase pull.
+// None at the moment: the old forced Running block and Gym/Social targets were
+// removed so blocks and targets are fully owner-controlled (existing values stay).
+function runMigrations() { return false; }
 
 // ─── Schedule helpers ─────────────────────────────────────────────────────────
 function getScheduleForDay(anchor, dow) {
@@ -641,14 +661,14 @@ function checkNotifications() {
   if (Notification.permission!=='granted') return;
   const dk=dayKey(), ts=nowStr(), dow=dayOfWeek();
   if (localStorage.getItem('notifDay')!==dk) {
-    notified={}; save(); localStorage.setItem('notifDay',dk);
+    notified={}; persistLocal(); localStorage.setItem('notifDay',dk);
   }
   sortedForDay(dow).forEach(a => {
     const s = getScheduleForDay(a, dow);
     if (!s) return;
     const k = `${dk}_${a.id}`;
     if (s.time===ts && !notified[k]) {
-      notified[k]=true; save();
+      notified[k]=true; persistLocal();
       new Notification(a.name, {body: a.mvs||'Time to transition.'});
     }
   });
@@ -665,7 +685,7 @@ function go(v) {
   render();
 }
 function render() {
-  document.getElementById('hDate').textContent = fmtDate(new Date());
+  document.getElementById('hDate').textContent = fmtDate(appNow());
   if (view !== 'setup') document.getElementById('header-right').innerHTML = '';
   ({today:renderToday, tmrw:renderTomorrow, week:renderWeek, stats:renderStats, journal:renderJournal, setup:renderSetup})[view]();
 }
@@ -717,7 +737,7 @@ function renderToday() {
           ? (planText?`<div class="card-plan"><span>📝</span><span>${esc(planText)}</span></div>`:'')
           : (showPlan?`<textarea class="plan-input" rows="2" placeholder="${planPlaceholder(a.name)}" oninput="saveNote('${dk}','${a.id}',this.value)">${esc(planText)}</textarea>`:'')}
         ${a.weeklyTarget?(()=>{const wc=getWeekCount(a.id);const et=getEffectiveTarget(a);const hit=wc>=et;return `<div class="card-week-count ${hit?'on-target':''}">${wc}/${et} this week${hit?' ✓':''}</div>`;})():''}
-        ${done&&a.trackCompletion?`<div class="done-note-wrap"><textarea class="done-note-field" rows="1" placeholder="What did you do?" onblur="saveDoneNote('${dk}','${a.id}',this.value)">${esc(done_notes[dk]?.[a.id]??'')}</textarea></div>`:''}
+        ${done&&a.trackCompletion?`<div class="done-note-wrap"><textarea class="done-note-field" rows="1" placeholder="What did you do?" oninput="saveDoneNote('${dk}','${a.id}',this.value)">${esc(done_notes[dk]?.[a.id]??'')}</textarea></div>`:''}
         ${showPlan?renderTaskList(a.id,'today'):''}
       </div>`;
     });
@@ -727,7 +747,7 @@ function renderToday() {
 
   // Eating well — after the last anchor block
   const ateWellWk=getAteWellWeekCount();
-  html+=`<div class="anchor-card">
+  if (SHOW_EATING_WELL) html+=`<div class="anchor-card">
     <div class="card-row"><span class="card-name">Eating well today?</span></div>
     <div style="display:flex;gap:8px;margin-top:10px">
       <button class="yn-btn ${j.ateWell===true?'yn-yes active':''}" onclick="setAteWell(true)">🥗 Yes</button>
@@ -738,26 +758,26 @@ function renderToday() {
 
   // Evening journal form
   html+=`<div class="journal-section">
-    <div class="journal-section-title">Evening reflection</div>
+    <div class="journal-section-title">Evening reflection <span id="saved-ind" class="saved-ind"></span></div>
     <div class="journal-field">
       <label>What went well?</label>
-      <textarea class="journal-textarea" rows="2" placeholder="One thing that worked today…" onblur="setJournalText('wentWell',this.value)">${esc(j.wentWell??'')}</textarea>
+      <textarea class="journal-textarea" rows="2" placeholder="One thing that worked today…" oninput="setJournalText('wentWell',this.value)">${esc(j.wentWell??'')}</textarea>
     </div>
     <div class="journal-field">
       <label>What got in the way?</label>
-      <textarea class="journal-textarea" rows="2" placeholder="What made today harder…" onblur="setJournalText('obstacle',this.value)">${esc(j.obstacle??'')}</textarea>
+      <textarea class="journal-textarea" rows="2" placeholder="What made today harder…" oninput="setJournalText('obstacle',this.value)">${esc(j.obstacle??'')}</textarea>
     </div>
     <div class="journal-field">
       <label>What's on your mind right now?</label>
-      <textarea class="journal-textarea" rows="2" placeholder="Anything you're carrying…" onblur="setJournalText('mindDump',this.value)">${esc(j.mindDump??'')}</textarea>
+      <textarea class="journal-textarea" rows="2" placeholder="Anything you're carrying…" oninput="setJournalText('mindDump',this.value)">${esc(j.mindDump??'')}</textarea>
     </div>
     <div class="journal-field">
       <label>What do you want to let go of?</label>
-      <textarea class="journal-textarea" rows="2" placeholder="Leave it here so you don't carry it to bed…" onblur="setJournalText('letGo',this.value)">${esc(j.letGo??'')}</textarea>
+      <textarea class="journal-textarea" rows="2" placeholder="Leave it here so you don't carry it to bed…" oninput="setJournalText('letGo',this.value)">${esc(j.letGo??'')}</textarea>
     </div>
     <div class="journal-field">
       <label>Food notes</label>
-      <textarea class="journal-textarea" rows="2" placeholder="Anything about today's eating? Cravings, skipped meals, what worked…" onblur="setJournalText('foodNote',this.value)">${esc(j.foodNote??'')}</textarea>
+      <textarea class="journal-textarea" rows="2" placeholder="Anything about today's eating? Cravings, skipped meals, what worked…" oninput="setJournalText('foodNote',this.value)">${esc(j.foodNote??'')}</textarea>
     </div>
   </div>`;
 
@@ -776,7 +796,7 @@ function renderTomorrow() {
     <div class="journal-section-title">Morning intention</div>
     <textarea class="journal-textarea" rows="3"
       placeholder="Write yourself a note for tomorrow morning. It will appear as a banner when you open the app."
-      onblur="saveAlignment('${tk}',this.value)">${esc(alignment[tk]??'')}</textarea>
+      oninput="saveAlignment('${tk}',this.value)">${esc(alignment[tk]??'')}</textarea>
   </div>`;
 
   if (!blocks.length) {
@@ -815,7 +835,7 @@ function saveNote(dateKey,anchorId,text) {
 // ─── Journal ──────────────────────────────────────────────────────────────────
 function renderJournal() {
   document.getElementById('hTitle').textContent='Journal';
-  const allDays=[...new Set([...Object.keys(journal),...Object.keys(notes)])].sort().reverse();
+  const allDays=sortDaysDesc([...new Set([...Object.keys(journal),...Object.keys(notes)])]);
   const recent=allDays.slice(0,10);
 
   let html=`<button class="export-btn" onclick="exportJournal()">📋 Export all to clipboard</button>
@@ -909,16 +929,22 @@ function setJournalText(field, val) {
   saveJournalData();
 }
 
+let savedTimer=null;
+function showSaved() {
+  const el=document.getElementById('saved-ind'); if(!el) return;
+  el.textContent='✓ saved'; el.classList.add('show');
+  clearTimeout(savedTimer); savedTimer=setTimeout(()=>el.classList.remove('show'),1500);
+}
 function saveJournalData() {
   localStorage.setItem('journal',JSON.stringify(journal));
-  if(syncKey) pushToSupabase();
+  schedulePush(); showSaved();
 }
 
 function saveAlignment(dateKey, val) {
   if(val.trim()) alignment[dateKey]=val.trim();
   else delete alignment[dateKey];
   localStorage.setItem('alignment',JSON.stringify(alignment));
-  if(syncKey) pushToSupabase();
+  schedulePush(); showSaved();
 }
 
 function exportJournal() {
@@ -935,7 +961,7 @@ function exportJournal() {
 // ─── Week ─────────────────────────────────────────────────────────────────────
 function renderWeek() {
   document.getElementById('hTitle').textContent='This Week';
-  const today=new Date(); today.setHours(0,0,0,0);
+  const today=todayDate();
 
   let html='';
   for (let i=6; i>=-1; i--) {
@@ -955,7 +981,7 @@ function renderWeek() {
           ${interactive?`onclick="togglePastBlock('${dk}','${a.id}')"`:''}>${esc(a.name)}</span>`;
       });
     }
-    if (!future) {
+    if (SHOW_EATING_WELL && !future) {
       const aw=journal[dk]?.ateWell;
       const awCls=aw===true?'chip-hit':aw===false?'chip-no':'chip-miss';
       const awInteractive=(isPast||isToday)&&!daySkip;
@@ -1014,7 +1040,7 @@ function toggleAllBlocks(dk,dow) {
 // ─── Stats ────────────────────────────────────────────────────────────────────
 function renderStats() {
   document.getElementById('hTitle').textContent='Stats';
-  const today=new Date(); today.setHours(0,0,0,0);
+  const today=todayDate();
   const thisMon=getMondayOf(today);
   const startD=startDate?new Date(startDate.replace(/-/g,'/')):null;
 
@@ -1131,7 +1157,7 @@ function renderStats() {
 
   // Eating well — days elapsed this week
   const ateWellWk=getAteWellWeekCount();
-  if (ateWellWk.total>0) {
+  if (SHOW_EATING_WELL && ateWellWk.total>0) {
     const awPct=Math.round((ateWellWk.done/ateWellWk.total)*100);
     const awFull=ateWellWk.done>=ateWellWk.total;
     html+=`<div class="stat-block clickable" onclick="openAnchorCalendar('ateWell')">
@@ -1224,7 +1250,7 @@ function openAnchorCalendar(id) {
 }
 const MONTH_NAMES=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 function renderCalendarGrid(id) {
-  const today=new Date(); today.setHours(0,0,0,0);
+  const today=todayDate();
   const weeksBack=11;
   const anchor = id==='ateWell' ? null : anchors.find(a=>a.id===id);
   const hasTarget = !!(anchor && anchor.weeklyTarget);
@@ -1274,13 +1300,15 @@ function renderSetup() {
         <span class="header-track-label" style="margin-bottom:0">Notifications</span>
         <div class="toggle-sw ${toggleCls}" onclick="handleNotifToggle()"></div>
       </div>
+      <div class="header-track-label">Day starts at</div>
+      <input class="header-track-input" id="day-boundary" type="time" value="${getBoundary()}" onchange="saveDayBoundary(this.value)" style="margin-bottom:8px">
       <div class="header-track-label">Tracking from</div>
       <input class="header-track-input" type="date" value="${startDate??''}" onchange="saveStartDate(this.value)">
     </div>`;
 
   // Sync status label
   const syncLabel = syncStatus==='ok'  ? '<span class="sync-status ok">✓ Synced</span>'
-                  : syncStatus==='error'? '<span class="sync-status error">⚠ Sync failed — check key</span>'
+                  : syncStatus==='error'? '<span class="sync-status busy">Sync paused — sign-in coming</span>'
                   : syncStatus==='busy' ? '<span class="sync-status busy">Syncing…</span>'
                   : '';
 
@@ -1331,7 +1359,7 @@ function renderSetup() {
 // ─── Backup / restore ─────────────────────────────────────────────────────────
 // Reads raw localStorage strings; never writes. The sync key is not included.
 const BACKUP_JSON_KEYS = ['anchors','scorecard','notes','skipped','journal','alignment','done_notes','tasks','notified'];
-const BACKUP_TEXT_KEYS = ['startDate','notifDay'];
+const BACKUP_TEXT_KEYS = ['startDate','notifDay','anchor_dayBoundary'];
 
 function buildBackup() {
   const data = {};
@@ -1426,6 +1454,11 @@ function confirmRestore() {
   location.reload();
 }
 
+function saveDayBoundary(val) {
+  if (!/^\d\d:\d\d$/.test(val)) return;
+  localStorage.setItem('anchor_dayBoundary', val);
+  render();
+}
 function saveStartDate(val) { startDate=val||null; save(); }
 
 // ─── Toggles ──────────────────────────────────────────────────────────────────
@@ -1512,7 +1545,7 @@ function saveDoneNote(dateKey, anchorId, val) {
   if(val.trim()) done_notes[dateKey][anchorId]=val.trim();
   else delete done_notes[dateKey][anchorId];
   localStorage.setItem('done_notes',JSON.stringify(done_notes));
-  if(syncKey) pushToSupabase();
+  schedulePush();
 }
 
 // ─── Block tasks ──────────────────────────────────────────────────────────────
@@ -1543,7 +1576,7 @@ function renderTaskList(anchorId, currentView) {
 
 function saveTasks() {
   localStorage.setItem('tasks', JSON.stringify(tasks));
-  if (syncKey) pushToSupabase();
+  schedulePush();
 }
 function handleAddTask(anchorId, input, currentView) {
   const text = input.value.trim();
@@ -1576,7 +1609,8 @@ function generateExportText() {
   const lines=['ANCHOR SYSTEM — Journal Export',`Generated: ${new Date().toLocaleString()}`,''];
   const allDayKeys=[...new Set([...Object.keys(journal),...Object.keys(done_notes),...Object.keys(notes),...Object.keys(scorecard).filter(dk=>{
     const d=parseDayKey(dk); return anchors.some(a=>anchorActiveOnDate(a,d));
-  })])].sort().reverse();
+  })])];
+  sortDaysDesc(allDayKeys);
   if(!allDayKeys.length){lines.push('No entries yet.');return lines.join('\n');}
   lines.push(`Anchors tracked since: ${startDate??'not set'}`,'');
   allDayKeys.forEach(dk=>{
@@ -1794,7 +1828,7 @@ function purgeOldDeleted() {
 // Drop anything dated before today so nothing outlives what the app can show you.
 function pruneStaleTasks() {
   let changed=false;
-  const today=new Date(); today.setHours(0,0,0,0);
+  const today=todayDate();
   Object.keys(tasks).forEach(aid=>{
     const before=tasks[aid].length;
     tasks[aid]=tasks[aid].filter(t=>!t.createdAt||parseDayKey(t.createdAt)>=today);
@@ -1807,7 +1841,7 @@ function pruneStaleTasks() {
 // ─── Init ─────────────────────────────────────────────────────────────────────
 purgeOldDeleted();
 const migrated=runMigrations(), pruned=pruneStaleTasks();
-if (migrated||pruned) save();
+if (migrated||pruned) persistLocal();
 render();
 if (syncKey) pullFromSupabase();
 setInterval(()=>{

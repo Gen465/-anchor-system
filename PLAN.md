@@ -226,7 +226,7 @@ One phase (or one sub-task) per session; start fresh sessions instead of one lon
 |---|---|---|
 | Assessment + plan | done (2026-11-30) | Read-only review; owner Q&A; this file and CLAUDE.md |
 | Design skills installed | done (2026-11-30) | `.claude/skills/` copied from finanzas-app (same pinned commits); see `.claude/skills/SOURCES.md` |
-| P0 | not started | Start here. Backup button ships to `main` first |
+| P0 | done on branch `claude/festive-feynman-h0iz6n` (2026-11-30), pending merge to `main` | Backup/restore in Setup; bugs 1–5 fixed (sort order, push-before-pull, forced Running/Gym/Social targets removed with existing values kept, 1 s debounced push, save-as-you-type with "saved" indicator); day-boundary setting (default 04:00, key `anchor_dayBoundary`); eating-well tracker hidden (data kept, flag `SHOW_EATING_WELL`); calm "Sync paused — sign-in coming" message. Browser-tested with synthetic data. Owner waived the phone backup. Food-notes field kept |
 | P1 | not started | |
 | P2 | not started | |
 | P3 | not started | |
