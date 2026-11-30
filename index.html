@@ -9,6 +9,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Anchors">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/dist/umd/supabase.js" integrity="sha384-uteMfOloLDGt042uDz+xHGF3ym63/WQ6rFq7murQRG8Ih7QrXGEGNtWd8688sb4O" crossorigin="anonymous"></script>
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -183,6 +184,17 @@ body {
 .saved-ind { text-transform:none; letter-spacing:0; font-size:11px; font-weight:400; color:#22c55e; margin-left:8px; opacity:0; transition:opacity .4s; }
 .saved-ind.show { opacity:1; }
 .sync-status { font-size: 11px; margin-top: 6px; text-align: right; }
+.form-input { width: 100%; padding: 13px 15px; border: 1.5px solid #e8e8e8; border-radius: 11px; font-size: 16px; font-family: inherit; outline: none; color: #1a1a1a; margin-bottom: 4px; }
+.form-input:focus { border-color: #4a7cf7; }
+.auth-code { letter-spacing: 4px; text-align: center; font-size: 20px; }
+.auth-sub { font-size: 14px; color: #666; margin: -12px 0 18px; line-height: 1.45; }
+.auth-sep { text-align: center; color: #aaa; font-size: 13px; margin: 14px 0; }
+.auth-msg { font-size: 13px; color: #64748b; min-height: 18px; margin-top: 10px; text-align: center; }
+.auth-msg.err { color: #b45309; }
+.auth-link { display: block; width: 100%; background: none; border: none; color: #4a7cf7; font: inherit; font-size: 14px; padding: 12px; cursor: pointer; }
+.kept-item { border-top: 1px solid #f0f0f0; padding: 10px 0; }
+.kept-meta { font-size: 12px; color: #999; margin-bottom: 4px; }
+.kept-text { font-size: 14px; color: #333; white-space: pre-wrap; }
 .sync-status.ok    { color: #22c55e; }
 .sync-status.error { color: #f97316; }
 .sync-status.busy  { color: #64748b; }
@@ -396,9 +408,7 @@ let notified  = JSON.parse(localStorage.getItem('notified'))  ?? {};
 let notes     = JSON.parse(localStorage.getItem('notes'))     ?? {};
 let skipped   = JSON.parse(localStorage.getItem('skipped'))   ?? {};
 let startDate = localStorage.getItem('startDate')             ?? null;
-let syncKey   = localStorage.getItem('syncKey')               ?? null;
 const SHOW_EATING_WELL = false; // tracker hidden; its data (journal[day].ateWell) is kept
-let syncStatus = 'idle'; // 'idle' | 'busy' | 'ok' | 'error'
 let journal    = JSON.parse(localStorage.getItem('journal'))    ?? {};
 let alignment  = JSON.parse(localStorage.getItem('alignment'))  ?? {};
 let done_notes = JSON.parse(localStorage.getItem('done_notes')) ?? {};
@@ -411,7 +421,7 @@ let isMultiSchedule     = false;
 let modalTrackCompletion = false;
 let modalHidePlanIfEmpty = false;
 
-// ─── Persistence ──────────────────────────────────────────────────────────────
+// ─── Persistence (device cache) ───────────────────────────────────────────────
 function persistLocal() {
   localStorage.setItem('anchors',   JSON.stringify(anchors));
   localStorage.setItem('scorecard', JSON.stringify(scorecard));
@@ -425,107 +435,588 @@ function persistLocal() {
   if (startDate) localStorage.setItem('startDate', startDate);
   else           localStorage.removeItem('startDate');
 }
-// Local write is immediate; the cloud push is debounced (~1 s) and never runs
-// before the first pull of a session has finished.
-let pushTimer = null, pullDone = !syncKey, pushing = false, pushAgain = false;
+function save() { persistLocal(); schedulePush(); }
+
+// ─── Sync (P1) ────────────────────────────────────────────────────────────────
+// The objects above (scorecard, notes, journal, …) stay the app's working copy.
+// Underneath, `store` holds the same data as records, one per day
+// ('YYYY-MM-DD') plus 'config', each field stamped {v, t, d, s}:
+//   v value (null = deleted), t time of the last edit, d device, s the server
+//   stamp this device last saw for the field.
+// Every save diffs the objects against the store, stamps only what changed and
+// queues it. Pushes go through public.anchor_push(), which merges field by
+// field (newer edit wins; a replaced text from another device is kept).
+// localStorage keys: anchor_store, anchor_queue, anchor_cursor, anchor_device,
+// anchor_auth (session), anchor_backup_preP1 (raw copy before the migration).
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DEFAULT_T = '1970-01-01T00:00:00.000Z';   // untouched default blocks: never pushed
+const LEGACY_FLOOR_T = '2000-01-02T00:00:00.000Z';
+function loadJSON(k) { try { return JSON.parse(localStorage.getItem(k)); } catch(e) { return null; } }
+const DEVICE = (() => {
+  let d = localStorage.getItem('anchor_device');
+  if (!d) { d = Math.random().toString(36).slice(2, 10).padEnd(8, '0'); localStorage.setItem('anchor_device', d); }
+  return d;
+})();
+let store = loadJSON('anchor_store');            // {r:{key:{field:{v,t,d,s}}}, kept:{key:[…]}}
+let queue = loadJSON('anchor_queue') ?? {};      // {key:{field:b}}  b = server stamp the edit was based on
+let cursor = localStorage.getItem('anchor_cursor');
+function saveSyncState() {
+  localStorage.setItem('anchor_store', JSON.stringify(store));
+  localStorage.setItem('anchor_queue', JSON.stringify(queue));
+}
+function queuedCount() { return Object.values(queue).reduce((n, q) => n + Object.keys(q).length, 0); }
+function keptCount() {
+  return Object.values(store?.kept ?? {}).reduce((n, a) => n + a.length, 0)
+    + Object.keys(store?.r?.config ?? {}).filter(f => f.startsWith('legacy:')).length;
+}
+// Key order doesn't matter (Postgres jsonb reorders object keys).
+const canon = v => Array.isArray(v) ? '[' + v.map(canon).join(',') + ']'
+  : v && typeof v === 'object' ? '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}'
+  : JSON.stringify(v ?? null);
+const same = (a, b) => canon(a) === canon(b);
+// Local placeholders (untouched defaults / a block list waiting for its first
+// sync): never pushed or cleared; dropped as soon as a real value exists.
+const isPlaceholder = e => e && (e.d === 'default' || e.d === 'local');
+// A new stamp is never older than the value it replaces, so an edit made after
+// seeing a value always wins, even if another device's clock runs ahead.
+function stampAfter(prevT) {
+  let t = new Date().toISOString();
+  if (prevT && t <= prevT) t = new Date(Date.parse(prevT) + 1).toISOString();
+  return t;
+}
+function todayKey() { return dayKey(); }
+
+// Fields this version of the app manages (only these can be cleared by a diff;
+// anything else in a record, e.g. from a newer version, is left alone).
+function managedField(key, f) {
+  if (key === 'config') return f.startsWith('anchor:') || f === 'startDate' || f === 'dayBoundary';
+  if (f.startsWith('task:')) return key >= todayKey();   // past days' tasks stay stored, just hidden
+  return /^(check|plan|did|journal):/.test(f) || f === 'skipped' || f === 'alignment';
+}
+
+// Working objects → {key: {field: value}}
+function flatten() {
+  const out = {};
+  const day = k => DAY_RE.test(k) ? (out[k] ??= {}) : null;
+  const each = (obj, fn) => Object.entries(obj ?? {}).forEach(([k, v]) => { const r = day(k); if (r && v && typeof v === 'object') fn(r, v); });
+  each(scorecard,  (r, o) => Object.entries(o).forEach(([id, v]) => { if (typeof v === 'boolean') r['check:' + id] = v; }));
+  each(notes,      (r, o) => Object.entries(o).forEach(([id, v]) => { if (typeof v === 'string' && v.trim()) r['plan:' + id] = v; }));
+  each(done_notes, (r, o) => Object.entries(o).forEach(([id, v]) => { if (typeof v === 'string' && v.trim()) r['did:' + id] = v; }));
+  each(journal,    (r, o) => Object.entries(o).forEach(([f, v]) => { if (f !== 'savedAt' && v !== null && v !== undefined && v !== '') r['journal:' + f] = v; }));
+  Object.entries(skipped ?? {}).forEach(([k, v]) => { const r = day(k); if (r && v) r.skipped = true; });
+  Object.entries(alignment ?? {}).forEach(([k, v]) => { const r = day(k); if (r && typeof v === 'string' && v.trim()) r.alignment = v; });
+  const tk = todayKey();
+  Object.entries(tasks ?? {}).forEach(([aid, list]) => (list ?? []).forEach(t => {
+    const r = day(t.createdAt || tk); if (r) r[`task:${aid}:${t.id}`] = { text: t.text, done: !!t.done };
+  }));
+  const cfg = out.config = {};
+  // pos (list order) is kept on the block itself, so a pull never looks like an edit
+  let next = Math.max(-1, ...anchors.map(a => Number.isFinite(a.pos) ? a.pos : -1)) + 1;
+  anchors.forEach(a => { if (!Number.isFinite(a.pos)) a.pos = next++; cfg['anchor:' + a.id] = { ...a }; });
+  if (startDate) cfg.startDate = startDate;
+  const bd = localStorage.getItem('anchor_dayBoundary');
+  if (bd) cfg.dayBoundary = bd;
+  return out;
+}
+
+// Diff the working objects against the store; stamp and queue what changed.
+//   tombstones:false  never clear fields (startup, restore)
+//   restore:true      stamp as a separate device so the server keeps replaced texts
+function captureChanges(opts = {}) {
+  if (!store) return 0;
+  const flat = flatten();
+  const d = opts.restore ? DEVICE + '-r' : DEVICE;
+  let n = 0;
+  const mark = (key, f, v) => {
+    const rec = store.r[key] ??= {}, cur = rec[f];
+    if (cur ? same(cur.v, v) : v === null) return;
+    if (opts.restore && (v === false || v === null)) return;   // a restore only adds back
+    rec[f] = { v, t: stampAfter(cur?.t), d, s: cur?.s ?? null };
+    const q = queue[key] ??= {};
+    if (!(f in q)) q[f] = opts.restore ? null : (cur?.s ?? null);
+    n++;
+  };
+  for (const [key, fs] of Object.entries(flat)) for (const [f, v] of Object.entries(fs)) mark(key, f, v);
+  if (opts.tombstones !== false)
+    for (const [key, fs] of Object.entries(store.r)) for (const [f, e] of Object.entries(fs))
+      if (e.v !== null && !isPlaceholder(e) && !(flat[key] && f in flat[key]) && managedField(key, f)) mark(key, f, null);
+  if (n) saveSyncState();
+  return n;
+}
+
+// Store → working objects (and the device cache).
+function applyStoreToMemory() {
+  const sc = {}, nt = {}, sk = {}, jn = {}, al = {}, dn = {}, tk = {};
+  const today = todayKey();
+  let anc = [], sd = null, bd = null;
+  for (const [key, fs] of Object.entries(store.r)) {
+    if (key === 'config') {
+      // real values win over placeholders; once any real block exists, placeholders go
+      // (the server's block list decides the settings too, see legacyConfigFields)
+      const real = Object.entries(fs).some(([f, e]) => f.startsWith('anchor:') && !isPlaceholder(e) && e.s);   // known to the server
+      if (real) {
+        let dropped = false;
+        for (const [f, e] of Object.entries(fs)) if (isPlaceholder(e)) { delete fs[f]; dropped = true; }
+        if (dropped) saveSyncState();
+      }
+      for (const [f, e] of Object.entries(fs)) {
+        if (e.v === null) continue;
+        if (f.startsWith('anchor:') && e.v && typeof e.v === 'object') anc.push({ a: e.v });
+        else if (f === 'startDate') sd = e.v;
+        else if (f === 'dayBoundary') bd = e.v;
+      }
+      continue;
+    }
+    for (const [f, e] of Object.entries(fs)) {
+      if (e.v === null) continue;
+      const i = f.indexOf(':'), p = i < 0 ? f : f.slice(0, i), rest = i < 0 ? '' : f.slice(i + 1);
+      if (p === 'check')        (sc[key] ??= {})[rest] = e.v;
+      else if (p === 'plan')    (nt[key] ??= {})[rest] = e.v;
+      else if (p === 'did')     (dn[key] ??= {})[rest] = e.v;
+      else if (p === 'journal') (jn[key] ??= {})[rest] = e.v;
+      else if (f === 'skipped') sk[key] = true;
+      else if (f === 'alignment') al[key] = e.v;
+      else if (p === 'task' && key >= today) {
+        const j = rest.indexOf(':'); if (j < 0 || !e.v) continue;
+        (tk[rest.slice(0, j)] ??= []).push({ id: rest.slice(j + 1), text: e.v.text, done: !!e.v.done, createdAt: key });
+      }
+    }
+  }
+  Object.values(tk).forEach(l => l.sort((a, b) => a.id < b.id ? -1 : 1));
+  if (anc.length) {
+    anchors = anc.map(x => x.a).sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0)).map(a => migrateAnchor({ ...a }));
+  }
+  scorecard = sc; notes = nt; skipped = sk; journal = jn; alignment = al; done_notes = dn; tasks = tk;
+  startDate = sd;
+  if (bd && /^\d\d:\d\d$/.test(bd)) localStorage.setItem('anchor_dayBoundary', bd);
+  persistLocal();
+}
+
+// ─── One-time local migration: zero-padded day keys (idempotent) ──────────────
+function padKey(k) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(k ?? '');
+  return m ? `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}` : k;
+}
+const PRE_P1_KEYS = ['anchors','scorecard','notes','skipped','journal','alignment','done_notes','tasks','startDate','notified','notifDay','anchor_dayBoundary'];
+function migrateDayKeys() {
+  // Raw copy of everything before the first P1 change (kept; included in Download backup).
+  if (localStorage.getItem('anchor_backup_preP1') === null && PRE_P1_KEYS.some(k => localStorage.getItem(k) !== null)) {
+    const raw = {};
+    PRE_P1_KEYS.forEach(k => { const v = localStorage.getItem(k); if (v !== null) raw[k] = v; });
+    try { localStorage.setItem('anchor_backup_preP1', JSON.stringify({ savedAt: new Date().toISOString(), raw })); }
+    catch(e) { return false; }   // no room for the copy → don't migrate yet
+  }
+  let changed = false;
+  const rekey = obj => {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = {};
+    // unpadded first, so an existing padded entry wins field by field
+    const keys = Object.keys(obj).sort((a, b) => (padKey(a) === a) - (padKey(b) === b));
+    for (const k of keys) {
+      const nk = padKey(k), v = obj[k];
+      if (nk !== k) changed = true;
+      const prev = out[nk];
+      out[nk] = (prev && v && typeof prev === 'object' && typeof v === 'object') ? { ...prev, ...v } : v;
+    }
+    return out;
+  };
+  scorecard = rekey(scorecard); notes = rekey(notes); skipped = rekey(skipped);
+  journal = rekey(journal); alignment = rekey(alignment); done_notes = rekey(done_notes);
+  Object.values(tasks ?? {}).forEach(l => (l ?? []).forEach(t => { if (t.createdAt && padKey(t.createdAt) !== t.createdAt) { t.createdAt = padKey(t.createdAt); changed = true; } }));
+  anchors.forEach(a => { if (a.deletedAt && padKey(a.deletedAt) !== a.deletedAt) { a.deletedAt = padKey(a.deletedAt); changed = true; } });
+  if (startDate && padKey(startDate) !== startDate) { startDate = padKey(startDate); changed = true; }
+  if (changed) persistLocal();
+  return changed;
+}
+
+// ─── Legacy import (data from before P1, on this device or the old cloud row) ─
+// Legacy values get the best real time we know (journal savedAt, else the day
+// itself), so the device that was used most recently wins, and anything edited
+// after P1 always beats them. Only filled-in values are imported.
+function legacyRecords(src, d, capT) {
+  const now = new Date().toISOString();
+  const cap = t => { let x = t > now ? now : t; if (capT && x > capT) x = capT; return x < LEGACY_FLOOR_T ? LEGACY_FLOOR_T : x; };
+  const dayT = k => cap(`${k}T12:00:00.000Z`);
+  const recs = {};
+  const put = (key, f, v, t) => { (recs[key] ??= {})[f] = { v, t, d, s: null }; };
+  let latest = LEGACY_FLOOR_T, hasDays = false;
+  const days = o => Object.entries(o ?? {}).filter(([k]) => DAY_RE.test(padKey(k)));
+  for (const [k, o] of days(src.scorecard)) for (const [id, v] of Object.entries(o ?? {})) if (v === true) { put(padKey(k), 'check:' + id, true, dayT(padKey(k))); hasDays = true; }
+  for (const [k, o] of days(src.notes)) for (const [id, v] of Object.entries(o ?? {})) if (typeof v === 'string' && v.trim()) { put(padKey(k), 'plan:' + id, v, dayT(padKey(k))); hasDays = true; }
+  for (const [k, o] of days(src.done_notes)) for (const [id, v] of Object.entries(o ?? {})) if (typeof v === 'string' && v.trim()) { put(padKey(k), 'did:' + id, v, dayT(padKey(k))); hasDays = true; }
+  for (const [k, v] of days(src.skipped)) if (v) { put(padKey(k), 'skipped', true, dayT(padKey(k))); hasDays = true; }
+  for (const [k, v] of days(src.alignment)) if (typeof v === 'string' && v.trim()) { put(padKey(k), 'alignment', v, dayT(padKey(k))); hasDays = true; }
+  for (const [k, o] of days(src.journal)) {
+    if (!o || typeof o !== 'object') continue;
+    const st = typeof o.savedAt === 'string' && /^\d{4}-\d\d-\d\dT/.test(o.savedAt) ? cap(new Date(o.savedAt).toISOString()) : dayT(padKey(k));
+    for (const [f, v] of Object.entries(o)) if (f !== 'savedAt' && v !== null && v !== undefined && v !== '') { put(padKey(k), 'journal:' + f, v, st); hasDays = true; }
+  }
+  const tk = todayKey();
+  for (const [aid, list] of Object.entries(src.tasks ?? {})) for (const t of (list ?? [])) {
+    const k = padKey(t.createdAt || tk);
+    if (DAY_RE.test(k) && k >= tk && t.text) put(k, `task:${aid}:${t.id}`, { text: t.text, done: !!t.done }, dayT(k));
+  }
+  for (const r of Object.values(recs)) for (const e of Object.values(r)) if (e.t > latest) latest = e.t;
+  // The block list and settings travel as a whole (see legacyConfigFields), and
+  // only from a device that was actually used, stamped with its latest activity.
+  let cfg = null;
+  if (hasDays) {
+    const fields = {};
+    (src.anchors ?? []).forEach((a, i) => { if (a && a.id) fields['anchor:' + a.id] = { ...migrateAnchor(a), deletedAt: a.deletedAt ? padKey(a.deletedAt) : a.deletedAt, pos: i }; });
+    if (src.startDate) fields.startDate = padKey(src.startDate);
+    if (src.dayBoundary) fields.dayBoundary = src.dayBoundary;
+    cfg = { t: latest, fields: JSON.parse(JSON.stringify(fields)) };
+  }
+  return { recs, cfg };
+}
+
+// A legacy block list wins as a whole when its device was used more recently
+// than every block on the server (then blocks it doesn't have are cleared, and
+// the server keeps them under "Earlier versions"). Otherwise it is stored whole
+// as 'legacy:<device>' (shown under "Earlier versions") and nothing is mixed in.
+// Any block edited after P1 has a newer stamp, so a legacy list never beats it.
+const CFG_FIELD = f => f.startsWith('anchor:') || f === 'startDate' || f === 'dayBoundary';
+function legacyConfigFields(cfg, srcD, row) {
+  const sf = Object.entries(row?.fields ?? {}).filter(([f, e]) => CFG_FIELD(f) && e.v !== null);
+  const serverT = sf.reduce((m, [, e]) => e.t > m ? e.t : m, '');
+  const out = {};
+  if (!sf.length || cfg.t > serverT) {
+    for (const [f, v] of Object.entries(cfg.fields)) out[f] = { v, t: cfg.t, d: srcD, b: null };
+    for (const [f] of sf) if (f.startsWith('anchor:') && !(f in cfg.fields)) out[f] = { v: null, t: cfg.t, d: srcD, b: null };
+  } else {
+    out['legacy:' + srcD] = { v: {
+      blocks: Object.entries(cfg.fields).filter(([f]) => f.startsWith('anchor:')).map(([, v]) => v),
+      startDate: cfg.fields.startDate ?? null, dayBoundary: cfg.fields.dayBoundary ?? null, lastUsed: cfg.t
+    }, t: cfg.t, d: srcD, b: null };
+  }
+  return out;
+}
+async function fetchConfigRow() {
+  const { data, error } = await sb.from('anchor_records').select('key,fields,kept,updated_at').eq('key', 'config');
+  if (error) throw error;
+  return data?.[0] ?? null;
+}
+async function pushLegacyConfig(cfg, srcD) {
+  const fields = legacyConfigFields(cfg, srcD, await fetchConfigRow());
+  const { data, error } = await sb.rpc('anchor_push', { p_records: [{ key: 'config', fields }] });
+  if (error) throw error;
+  applyServerRows(data, null);
+}
+
+function initStore() {
+  if (store && store.r) {
+    // Catch anything saved to the cache but not stamped yet (and restores).
+    const restore = localStorage.getItem('anchor_restorePending') === '1';
+    captureChanges({ tombstones: false, restore });
+    localStorage.removeItem('anchor_restorePending');
+    applyStoreToMemory();
+    return;
+  }
+  store = { r: {}, kept: {} };
+  const { recs, cfg } = legacyRecords({ scorecard, notes, done_notes, skipped, alignment, journal, tasks, anchors,
+                               startDate, dayBoundary: localStorage.getItem('anchor_dayBoundary') }, DEVICE, null);
+  for (const [key, fs] of Object.entries(recs)) for (const [f, e] of Object.entries(fs)) {
+    (store.r[key] ??= {})[f] = e;
+    (queue[key] ??= {})[f] = null;
+  }
+  // The block list stays a local placeholder until the first sync decides
+  // (pushLegacyConfig). Untouched defaults on an unused device are never pushed.
+  if (cfg) localStorage.setItem('anchor_legacyCfg', JSON.stringify(cfg));
+  const ph = cfg ? 'local' : 'default';
+  const local = cfg ? cfg.fields : Object.fromEntries(anchors.map((a, i) => ['anchor:' + a.id, { ...a, pos: i }]));
+  for (const [f, v] of Object.entries(local)) (store.r.config ??= {})[f] = { v, t: DEFAULT_T, d: ph, s: null };
+  localStorage.removeItem('anchor_restorePending');
+  saveSyncState();
+  applyStoreToMemory();   // the working copy now matches the store (unticked = not stored)
+}
+
+// ─── Supabase client + sign-in (same as Finanzas; own session key) ────────────
+const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: false,
+    storageKey: 'anchor_auth',
+    experimental: { passkey: true }
+  }
+}) : null;
+let session = null;
+let syncState = 'local';     // 'local' (signed out) | 'busy' | 'ok' | 'offline' | 'error'
+let lastSyncAt = null;
+let pushTimer = null, pushing = false, pushAgain = false, pulling = false;
+
+function setSync(s) { syncState = s; if (s === 'ok') lastSyncAt = Date.now(); if (view === 'setup') renderSetup(); }
 function schedulePush() {
-  if (!syncKey) return;
+  captureChanges();
+  if (!session) return;
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(pushToSupabase, 1000);
+  pushTimer = setTimeout(pushNow, 1000);
 }
 function flushPush() {
-  if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; pushToSupabase(); }
+  captureChanges();
+  if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+  if (session && queuedCount()) pushNow();
 }
-function save() { persistLocal(); schedulePush(); }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushPush(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushPush();
+  else syncAll();
+});
 window.addEventListener('pagehide', flushPush);
+window.addEventListener('online', () => syncAll());
 
-async function pushToSupabase() {
+function isOfflineError(e) { return navigator.onLine === false || /fetch|network|load failed/i.test(String(e?.message ?? e)); }
+
+// Server rows → store. Fields this device changed since sending stay local.
+function applyServerRows(rows, sent) {
+  captureChanges();
+  let changed = false;
+  for (const row of rows ?? []) {
+    const key = row.key, rec = store.r[key] ??= {}, q = queue[key];
+    for (const [f, se] of Object.entries(row.fields ?? {})) {
+      const loc = rec[f];
+      if (q && f in q) {
+        const s = sent?.[key]?.[f];
+        if (s && loc && s.t === loc.t && s.d === loc.d) {        // pushed and unchanged since
+          delete q[f];
+          rec[f] = { ...se, s: se.t };
+          if (!same(loc.v, se.v)) changed = true;
+        }
+        continue;                                               // still waiting: local value stays
+      }
+      if (!loc || !same(loc.v, se.v)) changed = true;
+      rec[f] = { ...se, s: se.t };
+    }
+    if (q && !Object.keys(q).length) delete queue[key];
+    if (Array.isArray(row.kept)) {
+      if (row.kept.length) store.kept[key] = row.kept; else delete store.kept[key];
+    }
+  }
+  saveSyncState();
+  if (changed) { applyStoreToMemory(); renderSoon(); }
+}
+
+async function pushNow() {
   pushTimer = null;
-  if (!syncKey || !pullDone) return;
+  if (!sb || !session) return;
   if (pushing) { pushAgain = true; return; }
-  pushing = true;
-  syncStatus = 'busy';
+  captureChanges();
+  const keys = Object.keys(queue);
+  if (!keys.length) return;
+  pushing = true; setSync('busy');
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/anchor_data`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`,
-        'Prefer': 'resolution=merge-duplicates'
-      },
-      body: JSON.stringify({
-        id: syncKey,
-        data: { anchors, scorecard, notes, skipped, startDate, journal, alignment, done_notes, tasks },
-        updated_at: new Date().toISOString()
-      })
-    });
-    syncStatus = res.ok ? 'ok' : 'error';
+    for (let i = 0; i < keys.length; i += 150) {
+      const sent = {}, batch = [];
+      for (const key of keys.slice(i, i + 150)) {
+        const fields = {};
+        for (const [f, b] of Object.entries(queue[key] ?? {})) {
+          const e = store.r[key]?.[f]; if (!e) continue;
+          fields[f] = { v: e.v, t: e.t, d: e.d, b };
+          (sent[key] ??= {})[f] = { t: e.t, d: e.d };
+        }
+        if (Object.keys(fields).length) batch.push({ key, fields });
+      }
+      if (!batch.length) continue;
+      const { data, error } = await sb.rpc('anchor_push', { p_records: batch });
+      if (error) throw error;
+      applyServerRows(data, sent);
+    }
+    setSync('ok');
   } catch(e) {
-    syncStatus = 'error';
+    setSync(isOfflineError(e) ? 'offline' : 'error');
   }
   pushing = false;
-  if (pushAgain) { pushAgain = false; schedulePush(); }
-  if (view === 'setup') renderSetup();
+  if (pushAgain) { pushAgain = false; clearTimeout(pushTimer); pushTimer = setTimeout(pushNow, 1000); }
 }
 
-async function pullFromSupabase() {
-  if (!syncKey) return;
-  pullDone = false;
-  syncStatus = 'busy';
+async function pullNow() {
+  if (!sb || !session || pulling) return;
+  pulling = true;
   try {
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/anchor_data?id=eq.${encodeURIComponent(syncKey)}&select=data`, {
-      headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
-    });
-    if (res.ok) {
-      const rows = await res.json();
-      if (rows.length > 0) {
-        const d = rows[0].data;
-        if (d.anchors)              anchors   = d.anchors.map(migrateAnchor);
-        if (d.scorecard)            scorecard = d.scorecard;
-        if (d.notes)                notes     = d.notes;
-        if (d.skipped)              skipped   = d.skipped;
-        if (d.startDate !== undefined) startDate = d.startDate;
-        if (d.journal)              journal    = d.journal;
-        if (d.alignment)            alignment  = d.alignment;
-        if (d.done_notes)           done_notes = d.done_notes;
-        if (d.tasks)                tasks      = d.tasks;
-        // persist locally without triggering another push
-        localStorage.setItem('anchors',   JSON.stringify(anchors));
-        localStorage.setItem('scorecard', JSON.stringify(scorecard));
-        localStorage.setItem('notes',     JSON.stringify(notes));
-        localStorage.setItem('skipped',   JSON.stringify(skipped));
-        localStorage.setItem('journal',    JSON.stringify(journal));
-        localStorage.setItem('alignment',  JSON.stringify(alignment));
-        localStorage.setItem('done_notes', JSON.stringify(done_notes));
-        localStorage.setItem('tasks',      JSON.stringify(tasks));
-        if (startDate) localStorage.setItem('startDate', startDate);
-        else           localStorage.removeItem('startDate');
-        // run migrations on fresh data, push back if anything changed
-        if (runMigrations()) {
-          localStorage.setItem('anchors', JSON.stringify(anchors));
-          schedulePush();
-        }
-      }
-      syncStatus = 'ok';
-      pullDone = true;
-    } else {
-      syncStatus = 'error';
+    // 2 min overlap: a write that committed late is not missed (merging is idempotent)
+    const since = cursor ? new Date(Date.parse(cursor) - 120000).toISOString() : '1970-01-01T00:00:00Z';
+    let rows = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await sb.from('anchor_records').select('key,fields,kept,updated_at')
+        .gt('updated_at', since).order('updated_at', { ascending: true }).order('key').range(from, from + 999);
+      if (error) throw error;
+      rows = rows.concat(data ?? []);
+      if (!data || data.length < 1000) break;
     }
+    applyServerRows(rows, null);
+    for (const r of rows) if (!cursor || r.updated_at > cursor) cursor = r.updated_at;
+    if (cursor) localStorage.setItem('anchor_cursor', cursor);
+    pulling = false;
+    return true;
   } catch(e) {
-    syncStatus = 'error';
+    pulling = false;
+    throw e;
   }
+}
+
+// The old shared row (before P1): read once per device and merged, never changed.
+async function importOldCloudRow() {
+  if (localStorage.getItem('anchor_cloudImported')) return;
+  const { data, error } = await sb.from('anchor_data').select('data,updated_at');
+  if (error) return;                       // table gone or not readable: nothing to import
+  for (const row of data ?? []) {
+    const d = row.data;
+    if (!d || typeof d !== 'object') continue;
+    const capT = row.updated_at ? new Date(row.updated_at).toISOString() : LEGACY_FLOOR_T;
+    const { recs, cfg } = legacyRecords({ ...d, anchors: Array.isArray(d.anchors) ? d.anchors : [] }, 'legacy-cloud', capT);
+    if (cfg) await pushLegacyConfig(cfg, 'legacy-cloud');
+    const batch = Object.entries(recs).map(([key, fs]) => ({ key, fields: Object.fromEntries(Object.entries(fs).map(([f, e]) => [f, { v: e.v, t: e.t, d: e.d, b: null }])) }));
+    for (let i = 0; i < batch.length; i += 150) {
+      const { data: out, error: err } = await sb.rpc('anchor_push', { p_records: batch.slice(i, i + 150) });
+      if (err) throw err;
+      applyServerRows(out, null);
+    }
+  }
+  localStorage.setItem('anchor_cloudImported', new Date().toISOString());
+}
+
+let syncing = false;
+async function syncAll() {
+  if (!sb || !session || syncing) return;
+  syncing = true; setSync('busy');
+  try {
+    const lc = loadJSON('anchor_legacyCfg');
+    if (lc) { await pushLegacyConfig(lc, DEVICE); localStorage.removeItem('anchor_legacyCfg'); }
+    await pushNow();
+    await importOldCloudRow();
+    await pullNow();
+    if (queuedCount()) await pushNow();
+    if (syncState === 'busy') setSync('ok');
+  } catch(e) {
+    setSync(isOfflineError(e) ? 'offline' : 'error');
+  }
+  syncing = false;
+}
+setInterval(() => { if (document.visibilityState === 'visible') syncAll(); }, 120000);
+
+// Re-render after a pull, but never under the user's fingers.
+let renderDeferred = false;
+function isTypingInContent() {
+  const a = document.activeElement;
+  return a && document.getElementById('content')?.contains(a) && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT');
+}
+function renderSoon() {
+  if (document.getElementById('modal')) { renderDeferred = true; return; }
+  if (isTypingInContent()) { renderDeferred = true; return; }
   render();
 }
+document.addEventListener('focusout', () => setTimeout(() => {
+  if (renderDeferred && !isTypingInContent() && !document.getElementById('modal')) { renderDeferred = false; render(); }
+}, 0));
 
-function saveSyncKey(val) {
-  syncKey = val.trim() || null;
-  if (syncKey) localStorage.setItem('syncKey', syncKey);
-  else         localStorage.removeItem('syncKey');
-  if (syncKey) pullFromSupabase();
-  else { syncStatus = 'idle'; renderSetup(); }
+// ─── Sign-in sheet ────────────────────────────────────────────────────────────
+function authMsg(t, err = false) { const el = document.getElementById('authMsg'); if (el) { el.textContent = t; el.classList.toggle('err', err); } }
+function openSignIn() {
+  if (!sb) { alert('Sign-in needs a connection. Your entries stay on this device meanwhile.'); return; }
+  closeModal();
+  const el = document.createElement('div');
+  el.className = 'overlay'; el.id = 'modal';
+  el.onclick = e => { if (e.target === el) closeModal(); };
+  el.innerHTML = `<div class="modal auth-sheet">
+    <h2>Sign in to sync</h2>
+    <p class="auth-sub">Your phone and computer share your entries once you're signed in. Anchor keeps working without it.</p>
+    <button class="btn-save" id="pkBtn" onclick="signInPasskey()">Sign in with passkey</button>
+    <div class="auth-sep">or</div>
+    <div id="otpStep1">
+      <input class="form-input" type="email" id="authEmail" placeholder="Email" autocomplete="username webauthn" inputmode="email">
+      <button class="btn-cancel" onclick="sendOtp()">Email me a sign-in code</button>
+    </div>
+    <div id="otpStep2" style="display:none">
+      <input class="form-input auth-code" type="text" id="authCode" placeholder="Code" inputmode="numeric" autocomplete="one-time-code" maxlength="10">
+      <button class="btn-save" onclick="verifyOtp()">Sign in</button>
+      <button class="auth-link" onclick="otpBack()">Use a different email</button>
+    </div>
+    <div class="auth-msg" id="authMsg" aria-live="polite"></div>
+    <button class="auth-link" onclick="closeModal()">Not now</button>
+  </div>`;
+  document.body.appendChild(el);
+}
+async function signInPasskey() {
+  if (!window.PublicKeyCredential) return authMsg('This browser does not support passkeys. Use the email code.', true);
+  authMsg('Waiting for passkey…');
+  const { error } = await sb.auth.signInWithPasskey();
+  if (error) return authMsg(error.code === 'webauthn_credential_not_found'
+    ? 'No passkey for this site yet. Sign in with an email code, then add one in Setup.'
+    : (error.message || 'Passkey sign-in did not work. Try the email code.'), true);
+}
+async function sendOtp() {
+  const email = document.getElementById('authEmail').value.trim();
+  if (!email) return authMsg('Enter your email', true);
+  authMsg('Sending…');
+  const { error } = await sb.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
+  // Same message either way: don't reveal whether the address is the owner's.
+  if (error && error.status !== 422 && error.status !== 400) return authMsg(error.message, true);
+  document.getElementById('otpStep1').style.display = 'none';
+  document.getElementById('otpStep2').style.display = '';
+  authMsg('If that address is the owner account, a code is on its way.');
+  document.getElementById('authCode').focus();
+}
+async function verifyOtp() {
+  const email = document.getElementById('authEmail').value.trim();
+  const token = document.getElementById('authCode').value.trim();
+  if (!token) return authMsg('Enter the code', true);
+  authMsg('Checking…');
+  const { error } = await sb.auth.verifyOtp({ email, token, type: 'email' });
+  if (error) return authMsg('That code did not work. Try again or request a new one.', true);
+}
+function otpBack() {
+  document.getElementById('otpStep2').style.display = 'none';
+  document.getElementById('otpStep1').style.display = '';
+  authMsg('');
+}
+async function addPasskey() {
+  const { error } = await sb.auth.registerPasskey();
+  alert(error ? (error.code === 'webauthn_credential_exists' ? 'This device already has a passkey.' : 'Passkey not added: ' + error.message) : 'Passkey added. Next time, sign in with one tap.');
+}
+async function signOut() {
+  if (!confirm('Sign out on this device? Your entries stay here; they sync again when you sign back in.')) return;
+  flushPush();
+  await sb.auth.signOut({ scope: 'local' });
+}
+function showKept() {
+  const items = [];
+  for (const [key, list] of Object.entries(store.kept ?? {})) for (const k of list) items.push({ key, ...k });
+  for (const [f, e] of Object.entries(store.r.config ?? {}))
+    if (f.startsWith('legacy:') && e.v) items.push({ key: 'config', f, v: `From ${e.d === 'legacy-cloud' ? 'the old sync' : 'another device'} (last used ${String(e.v.lastUsed || '').slice(0, 10)}): ` + (e.v.blocks || []).map(b => b.name).join(', '), t: e.t });
+  items.sort((a, b) => (b.t || '').localeCompare(a.t || ''));
+  const label = f => {
+    const [p, rest] = [f.split(':')[0], f.split(':').slice(1).join(':')];
+    const name = id => anchors.find(a => a.id === id)?.name || 'block';
+    return p === 'journal' ? ({ wentWell:'Went well', obstacle:'In the way', mindDump:'On my mind', letGo:'Letting go', foodNote:'Food notes' }[rest] || rest)
+      : p === 'plan' ? `Plan · ${name(rest)}` : p === 'did' ? `What I did · ${name(rest.split(':')[0])}`
+      : p === 'task' ? `Task · ${name(rest.split(':')[0])}` : p === 'anchor' ? 'Block settings' : p === 'legacy' ? 'Older block list' : f;
+  };
+  const text = v => typeof v === 'string' ? v : v && typeof v === 'object' ? (v.text ?? v.name ?? JSON.stringify(v)) : String(v);
+  closeModal();
+  const el = document.createElement('div');
+  el.className = 'overlay'; el.id = 'modal';
+  el.onclick = e => { if (e.target === el) closeModal(); };
+  el.innerHTML = `<div class="modal">
+    <h2>Earlier versions</h2>
+    <p class="auth-sub">When the same text was changed on two devices, the newer one is used and the other is kept here.</p>
+    ${items.map(k => `<div class="kept-item">
+      <div class="kept-meta">${k.key === 'config' ? 'Setup' : esc(fmtDate(parseDayKey(k.key)))} · ${esc(label(k.f))}</div>
+      <div class="kept-text">${esc(text(k.v))}</div></div>`).join('') || '<p class="auth-sub">Nothing here.</p>'}
+    <button class="btn-cancel" onclick="closeModal()">Close</button>
+  </div>`;
+  document.body.appendChild(el);
+}
+function syncLine() {
+  if (!sb) return 'Offline — sign-in loads when you\'re back online. Entries stay on this device.';
+  if (!session) return 'Not signed in — entries stay on this device.';
+  const waiting = queuedCount();
+  if (syncState === 'busy') return 'Syncing…';
+  if (syncState === 'offline') return `Offline — ${waiting ? waiting + ' change' + (waiting === 1 ? '' : 's') + ' will' : 'will'} sync when you're back online.`;
+  if (syncState === 'error') return 'Couldn\'t reach the server just now — will try again.';
+  if (lastSyncAt) {
+    const m = Math.round((Date.now() - lastSyncAt) / 60000);
+    return `✓ Synced ${m < 1 ? 'just now' : m === 1 ? '1 min ago' : m + ' min ago'}`;
+  }
+  return 'Signed in.';
 }
 
 // ─── Date helpers ─────────────────────────────────────────────────────────────
@@ -542,9 +1033,9 @@ function pad(n)     { return String(n).padStart(2,'0'); }
 function getBoundary() { return localStorage.getItem('anchor_dayBoundary') || '04:00'; }
 function appNow() { return new Date(Date.now() - toMin(getBoundary())*60000); }
 function todayDate() { const d=appNow(); d.setHours(0,0,0,0); return d; }
-function dayKey(d=appNow()) { return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`; }
+function dayKey(d=appNow()) { return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; }   // YYYY-MM-DD (P1)
 function dayOfWeek(d=appNow()) { return d.getDay(); }
-// Sort day keys (YYYY-M-D, not zero-padded) chronologically, newest first.
+// Sort day keys chronologically, newest first (works for old YYYY-M-D keys too).
 function sortDaysDesc(keys) { return keys.sort((a,b)=>parseDayKey(b)-parseDayKey(a)); }
 function fmtDate(d) { return d.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'}); }
 function getMondayOf(date) {
@@ -1306,12 +1797,6 @@ function renderSetup() {
       <input class="header-track-input" type="date" value="${startDate??''}" onchange="saveStartDate(this.value)">
     </div>`;
 
-  // Sync status label
-  const syncLabel = syncStatus==='ok'  ? '<span class="sync-status ok">✓ Synced</span>'
-                  : syncStatus==='error'? '<span class="sync-status busy">Sync paused — sign-in coming</span>'
-                  : syncStatus==='busy' ? '<span class="sync-status busy">Syncing…</span>'
-                  : '';
-
   const blocks=[...anchors].filter(a=>!a.deletedAt).sort((a,b)=>toMin(a.schedules[0].time)-toMin(b.schedules[0].time));
 
   let html=`
@@ -1334,15 +1819,14 @@ function renderSetup() {
 
     <div class="setup-section">
       <div class="setup-section-title">Sync</div>
-      <div class="start-date-row">
-        <div class="start-date-info">
-          <div class="start-date-label">Sync key</div>
-          <div class="start-date-sub">Same key on all devices syncs your data</div>
-        </div>
-        <input class="sync-input" type="text" placeholder="e.g. myanchors" value="${esc(syncKey??'')}"
-          onchange="saveSyncKey(this.value)">
-      </div>
-      ${syncLabel?`<div style="text-align:right;margin-top:6px">${syncLabel}</div>`:''}
+      <div class="start-date-sub" id="sync-line">${esc(syncLine())}</div>
+      ${session ? `
+        ${session.user?.email ? `<div class="start-date-sub" style="margin-top:4px">Signed in as ${esc(session.user.email)}</div>` : ''}
+        <button class="add-btn" onclick="syncAll()">↻ Sync now</button>
+        ${keptCount() ? `<button class="add-btn" onclick="showKept()">Earlier versions kept (${keptCount()})</button>` : ''}
+        <button class="add-btn" onclick="addPasskey()">🔑 Add a passkey on this device</button>
+        <button class="add-btn" onclick="signOut()">Sign out</button>`
+      : `<button class="btn-save" style="margin-top:10px" onclick="openSignIn()">Sign in</button>`}
     </div>
 
     <div class="setup-section">
@@ -1357,9 +1841,12 @@ function renderSetup() {
 
 
 // ─── Backup / restore ─────────────────────────────────────────────────────────
-// Reads raw localStorage strings; never writes. The sync key is not included.
+// Reads raw localStorage strings; never writes. The sign-in session is not included.
+// anchor_store (synced records incl. earlier versions) and anchor_backup_preP1 (raw
+// copy from before P1) are included for safekeeping; Restore doesn't overwrite them.
 const BACKUP_JSON_KEYS = ['anchors','scorecard','notes','skipped','journal','alignment','done_notes','tasks','notified'];
 const BACKUP_TEXT_KEYS = ['startDate','notifDay','anchor_dayBoundary'];
+const BACKUP_EXTRA_KEYS = ['anchor_store','anchor_backup_preP1'];
 
 function buildBackup() {
   const data = {};
@@ -1371,7 +1858,12 @@ function buildBackup() {
     const raw = localStorage.getItem(k);
     if (raw !== null) data[k] = raw;
   });
-  return { app:'anchor-system', version:1, exportedAt:new Date().toISOString(), data };
+  const extra = {};
+  BACKUP_EXTRA_KEYS.forEach(k => {
+    const raw = localStorage.getItem(k);
+    if (raw !== null) { try { extra[k] = JSON.parse(raw); } catch(e) {} }
+  });
+  return { app:'anchor-system', version:2, exportedAt:new Date().toISOString(), data, extra };
 }
 
 function downloadBackup() {
@@ -1427,11 +1919,11 @@ function previewRestore(input) {
     el.onclick = e => { if (e.target === el) closeModal(); };
     el.innerHTML = `<div class="modal">
       <h2>Restore from backup?</h2>
-      <p style="font-size:14px;color:#666;margin-bottom:10px">Backup made ${esc(String(b.exportedAt||'unknown').slice(0,16).replace('T',' '))}. Everything on this device will be <b>replaced</b> by the backup:</p>
+      <p style="font-size:14px;color:#666;margin-bottom:10px">Backup made ${esc(String(b.exportedAt||'unknown').slice(0,16).replace('T',' '))}. The backup's entries are added back. Where both have something for the same day, the backup's version is used${session?' and synced; the other text is kept under "Earlier versions"':''}. Nothing is deleted.</p>
       <table id="restore-preview" style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:14px">
         <tr style="text-align:left;color:#888"><th>&nbsp;</th><th>Now</th><th>Backup</th></tr>${rows}</table>
       <p style="font-size:13px;color:#888;margin-bottom:10px">Tip: download a backup of the current data first if unsure.</p>
-      <button class="btn-save" id="restore-confirm" onclick="confirmRestore()">Replace my data</button>
+      <button class="btn-save" id="restore-confirm" onclick="confirmRestore()">Restore</button>
       <button class="btn-cancel" onclick="pendingRestore=null;closeModal()">Cancel</button>
     </div>`;
     document.body.appendChild(el);
@@ -1442,14 +1934,29 @@ function previewRestore(input) {
 function confirmRestore() {
   const b = pendingRestore; if (!b) return;
   const d = b.data;
+  // Add the backup on top of what is here (merge per day/field), never wipe:
+  // the next start stamps the backup's values as new edits (anchor_restorePending).
+  const merged = {};
   BACKUP_JSON_KEYS.forEach(k => {
-    if (d[k] !== undefined && d[k] !== null) localStorage.setItem(k, JSON.stringify(d[k]));
-    else localStorage.removeItem(k);
+    const cur = loadJSON(k), inc = d[k];
+    if (inc === undefined || inc === null) return;
+    if (Array.isArray(inc)) {                       // anchors: by id, backup wins
+      const byId = new Map((Array.isArray(cur) ? cur : []).map(a => [a.id, a]));
+      inc.forEach(a => { if (a && a.id) byId.set(a.id, a); });
+      merged[k] = [...byId.values()];
+    } else if (typeof inc === 'object') {
+      const out = { ...(cur && typeof cur === 'object' ? cur : {}) };
+      Object.entries(inc).forEach(([dk0, v]) => {
+        const dk = padKey(dk0);                      // old backups use YYYY-M-D
+        out[dk] = (v && typeof v === 'object' && !Array.isArray(v) && out[dk] && typeof out[dk] === 'object' && !Array.isArray(out[dk])) ? { ...out[dk], ...v }
+          : (Array.isArray(v) && Array.isArray(out[dk])) ? [...new Map([...out[dk], ...v].map(t => [t.id, t])).values()] : v;
+      });
+      merged[k] = out;
+    }
   });
-  BACKUP_TEXT_KEYS.forEach(k => {
-    if (typeof d[k] === 'string') localStorage.setItem(k, d[k]);
-    else localStorage.removeItem(k);
-  });
+  Object.entries(merged).forEach(([k, v]) => localStorage.setItem(k, JSON.stringify(v)));
+  BACKUP_TEXT_KEYS.forEach(k => { if (typeof d[k] === 'string') localStorage.setItem(k, d[k]); });
+  localStorage.setItem('anchor_restorePending', '1');
   pendingRestore = null;
   location.reload();
 }
@@ -1457,6 +1964,7 @@ function confirmRestore() {
 function saveDayBoundary(val) {
   if (!/^\d\d:\d\d$/.test(val)) return;
   localStorage.setItem('anchor_dayBoundary', val);
+  schedulePush();
   render();
 }
 function saveStartDate(val) { startDate=val||null; save(); }
@@ -1809,7 +2317,7 @@ function saveAnchor() {
 }
 function deleteAnchor() {
   const a=anchors.find(x=>x.id===editId);
-  if(!confirm(`Remove "${a?.name}"?\n\nIt will disappear from your daily view immediately but will still count in stats for the next 30 days.`)) return;
+  if(!confirm(`Remove "${a?.name}"?\n\nIt will disappear from your daily view. Days it was part of still count in stats.`)) return;
   const idx=anchors.findIndex(x=>x.id===editId);
   anchors[idx]={ ...anchors[idx], deletedAt: dayKey() };
   save(); closeModal(); renderSetup();
@@ -1819,10 +2327,8 @@ function deleteAnchor() {
 function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
-function purgeOldDeleted() {
-  const cutoff=new Date(); cutoff.setDate(cutoff.getDate()-30); cutoff.setHours(0,0,0,0);
-  anchors=anchors.filter(a=>{ if(!a.deletedAt) return true; return parseDayKey(a.deletedAt)>=cutoff; });
-}
+// Deleted blocks are no longer purged after 30 days (P1): they stay with
+// deletedAt so every device agrees and old stats/exports don't change.
 // Tasks are day-scoped in the UI (renderTaskList hides anything not dated today/tomorrow),
 // but were never actually deleted — leaving stale, unreachable tasks lingering in exports.
 // Drop anything dated before today so nothing outlives what the app can show you.
@@ -1839,11 +2345,28 @@ function pruneStaleTasks() {
 }
 
 // ─── Init ─────────────────────────────────────────────────────────────────────
-purgeOldDeleted();
+migrateDayKeys();
+initStore();
 const migrated=runMigrations(), pruned=pruneStaleTasks();
 if (migrated||pruned) persistLocal();
 render();
-if (syncKey) pullFromSupabase();
+if (sb) sb.auth.onAuthStateChange((event, s) => {
+  session = s;
+  if (event === 'SIGNED_OUT') { setSync('local'); render(); return; }
+  if (s && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION')) {
+    if (document.querySelector('#modal .auth-sheet')) closeModal();
+    setTimeout(syncAll, 0);
+    if (view === 'setup') renderSetup();
+  }
+  if (!s && event === 'INITIAL_SESSION') {
+    setSync('local');
+    // Offer sign-in once after this update; never blocks the app.
+    if (!localStorage.getItem('anchor_signinOffered')) {
+      localStorage.setItem('anchor_signinOffered', new Date().toISOString());
+      setTimeout(() => { if (!session && !document.getElementById('modal')) openSignIn(); }, 0);
+    }
+  }
+});
 setInterval(()=>{
   const active=document.activeElement;
   const isTyping=active && document.getElementById('content')?.contains(active) && (active.tagName==='TEXTAREA'||active.tagName==='INPUT');

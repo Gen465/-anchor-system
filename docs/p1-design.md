@@ -1,6 +1,7 @@
 # P1 design — sign-in and sync
 
-Status: **proposal, waiting for the owner's OK** (Stage 1). No code yet.
+Status: **approved 2026-11-30, built** on branch `claude/confident-albattani-1sck3u`;
+migration applied to the project (additive). Section 9 lists what changed while building.
 
 ## 1. What is there now (metadata only, read 2026-11-30)
 
@@ -176,3 +177,46 @@ Then you do the real end-to-end check on your phone and desktop.
 
 Not in P1. After you confirm sync works, a later migration renames it to
 `anchor_data_retired` (no drop) and a later one drops it, each with your OK.
+
+## 9. Changes made while building (2026-11-30)
+
+- **Session:** separate key `anchor_auth` (owner chose it). The sign-in sheet
+  opens once on the first launch after the update; "Not now" closes it and it
+  is always reachable from Setup → Sync.
+- **Writes only through `anchor_push`:** it is `security definer` (checks
+  `private.is_owner()` first, `search_path ''`), and `authenticated` gets
+  `select` only on `anchor_records`, so the app can't write around the merge
+  and nothing can delete. The Supabase advisor flags "signed-in users can
+  execute a SECURITY DEFINER function": intended, the function is the only
+  write path and refuses non-owners. Future stamps are clamped to now + 10 min.
+- **Block list and settings at first sign-in travel as a whole**, not field by
+  field: the list from the most recently used device wins (its activity time
+  is the newest journal `savedAt` or day with data); blocks it doesn't have
+  are cleared and the server keeps them under Earlier versions; a list that
+  loses is stored whole as `legacy:<device>` (also shown under Earlier
+  versions). Field-by-field union would have brought back blocks deleted on
+  another device. A device without any day data never pushes its blocks (the
+  built-in examples stay local until the real list arrives). After P1, block
+  edits merge per block as designed.
+- **Legacy stamps:** journal fields use the day's `savedAt`; other day fields
+  use noon UTC of that day; the old cloud row is capped at its `updated_at`.
+- **Comparison ignores JSON key order** (Postgres `jsonb` reorders keys) and
+  each block keeps its `pos`, so a pull never looks like an edit.
+- **Restore from backup** now adds the backup on top (per day/field) instead of
+  replacing; with sync, the backup's values win and replaced texts are kept.
+  Download backup also includes `anchor_store` and `anchor_backup_preP1`.
+- **Deleted blocks are no longer purged** after 30 days (known bug 8).
+
+### Tests run
+
+- `tests/db/run.sh`: migration applied twice on a throwaway local Postgres,
+  24 checks (merge rules, kept, tombstones, clamping, bad input, owner can't
+  write directly or delete, non-owner and anon refused).
+- `node tests/sync-e2e.js`: 79 checks, two browser contexts plus a third fresh
+  device, real supabase-js 2.119.0 against `tests/fake-supabase.js`.
+- Real database, in a transaction that is rolled back: anon select / insert /
+  delete / push and `anchor_data` refused; signed-in non-owner reads 0 rows and
+  can't push; owner merge works (newer wins, other kept); owner delete refused.
+  The table was empty afterwards. (HTTP calls to the project from the build
+  container are blocked by its network policy, so the API itself was checked
+  through the same database roles PostgREST uses.)

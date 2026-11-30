@@ -87,6 +87,11 @@ the journal from the desktop. Missing days must never feel like failing.
 - Data: 12 localStorage keys (`anchors`, `scorecard`, `notes`, `skipped`,
   `journal`, `alignment`, `done_notes`, `tasks`, `startDate`, `syncKey`,
   `notified`, `notifDay`). Day keys are `YYYY-M-D` (not zero-padded).
+  **Since P1:** day keys are `YYYY-MM-DD`; sync keys `anchor_store`,
+  `anchor_queue`, `anchor_cursor`, `anchor_device`, `anchor_auth` (session),
+  `anchor_backup_preP1`, plus one-time markers `anchor_legacyCfg`,
+  `anchor_cloudImported`, `anchor_signinOffered`, `anchor_restorePending`.
+  `syncKey` is left untouched and ignored.
   IndexedDB holds only the OneDrive file handle.
 - Sync: table `anchor_data (id text = user-chosen "sync key", data jsonb,
   updated_at)`. The whole state is pushed as one blob on every change and pulled
@@ -215,7 +220,6 @@ One phase (or one sub-task) per session; start fresh sessions instead of one lon
 - P2: exact core reflection questions and the rotating pool.
 - P2: content of the morning view beyond "today's commitments + last night's note".
 - P5: reminder times (morning / evening).
-- P1: share the sign-in session with Finanzas, or keep separate keys?
 - P2: Web Speech API sends audio to the browser's speech service. OK, or keyboard mic only?
 - P7: keep the repo public, or move to private hosting?
 - Later: configurable daily trackers (eating well, etc.)?
@@ -226,8 +230,8 @@ One phase (or one sub-task) per session; start fresh sessions instead of one lon
 |---|---|---|
 | Assessment + plan | done (2026-11-30) | Read-only review; owner Q&A; this file and CLAUDE.md |
 | Design skills installed | done (2026-11-30) | `.claude/skills/` copied from finanzas-app (same pinned commits); see `.claude/skills/SOURCES.md` |
-| P0 | done on branch `claude/festive-feynman-h0iz6n` (2026-11-30), pending merge to `main` | Backup/restore in Setup; bugs 1–5 fixed (sort order, push-before-pull, forced Running/Gym/Social targets removed with existing values kept, 1 s debounced push, save-as-you-type with "saved" indicator); day-boundary setting (default 04:00, key `anchor_dayBoundary`); eating-well tracker hidden (data kept, flag `SHOW_EATING_WELL`); calm "Sync paused — sign-in coming" message. Browser-tested with synthetic data. Owner waived the phone backup. Food-notes field kept |
-| P1 | not started | |
+| P0 | done, merged to `main` (2026-11-30) | Backup/restore in Setup; bugs 1–5 fixed (sort order, push-before-pull, forced Running/Gym/Social targets removed with existing values kept, 1 s debounced push, save-as-you-type with "saved" indicator); day-boundary setting (default 04:00, key `anchor_dayBoundary`); eating-well tracker hidden (data kept, flag `SHOW_EATING_WELL`); calm "Sync paused — sign-in coming" message. Browser-tested with synthetic data. Owner waived the phone backup. Food-notes field kept |
+| P1 | built on branch `claude/confident-albattani-1sck3u` (2026-11-30), **waiting for the owner's phone/desktop check and OK to merge** | Design `docs/p1-design.md` (approved; §9 = changes while building). Sign-in: supabase-js 2.119.0 + SRI, passkey + email code, own session key `anchor_auth`, never blocks the app. Sync: table `anchor_records` (one row per `YYYY-MM-DD` day + `config`), field-level merge in `anchor_push()` (newer wins, replaced text kept under "Earlier versions", no deletes). Migration `supabase/migrations/20261201100000_anchor_p1_records.sql` **applied** (additive). Local day keys migrated to zero-padded with a raw copy in `anchor_backup_preP1`. Sync-key UI removed. Tests: `tests/db/run.sh` (24), `node tests/sync-e2e.js` (79), rolled-back role checks on the real DB. **Owner: sign in on the phone first, then desktop; then confirm before `anchor_data` is retired (rename first, drop later).** |
 | P2 | not started | |
 | P3 | not started | |
 | P4 | not started | |
