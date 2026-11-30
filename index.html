@@ -1315,8 +1315,115 @@ function renderSetup() {
           onchange="saveSyncKey(this.value)">
       </div>
       ${syncLabel?`<div style="text-align:right;margin-top:6px">${syncLabel}</div>`:''}
+    </div>
+
+    <div class="setup-section">
+      <div class="setup-section-title">Backup</div>
+      <div class="start-date-sub" style="margin-bottom:10px">Saves all your data on this device as one file. Downloading changes nothing.</div>
+      <button class="add-btn" onclick="downloadBackup()">⬇ Download backup</button>
+      <button class="add-btn" onclick="document.getElementById('restore-file').click()">⬆ Restore from backup…</button>
+      <input type="file" id="restore-file" accept="application/json,.json" style="display:none" onchange="previewRestore(this)">
     </div>`;
   document.getElementById('content').innerHTML=html;
+}
+
+
+// ─── Backup / restore ─────────────────────────────────────────────────────────
+// Reads raw localStorage strings; never writes. The sync key is not included.
+const BACKUP_JSON_KEYS = ['anchors','scorecard','notes','skipped','journal','alignment','done_notes','tasks','notified'];
+const BACKUP_TEXT_KEYS = ['startDate','notifDay'];
+
+function buildBackup() {
+  const data = {};
+  BACKUP_JSON_KEYS.forEach(k => {
+    const raw = localStorage.getItem(k);
+    if (raw !== null) { try { data[k] = JSON.parse(raw); } catch(e) { data[k] = null; } }
+  });
+  BACKUP_TEXT_KEYS.forEach(k => {
+    const raw = localStorage.getItem(k);
+    if (raw !== null) data[k] = raw;
+  });
+  return { app:'anchor-system', version:1, exportedAt:new Date().toISOString(), data };
+}
+
+function downloadBackup() {
+  const b = buildBackup();
+  const blob = new Blob([JSON.stringify(b, null, 2)], { type:'application/json' });
+  const n = new Date();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `anchor-backup-${n.getFullYear()}-${pad(n.getMonth()+1)}-${pad(n.getDate())}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function backupSummary(d) {
+  const cnt = o => (o && typeof o === 'object') ? Object.keys(o).length : 0;
+  const nonEmpty = o => (o && typeof o === 'object')
+    ? Object.values(o).filter(v => typeof v === 'string' ? v.trim() : v && typeof v === 'object' ? Object.values(v).some(x => typeof x === 'string' ? x.trim() : x) : v).length : 0;
+  return [
+    ['Anchor blocks', Array.isArray(d.anchors) ? d.anchors.filter(a => !a.deletedAt).length : 0],
+    ['Days with check-offs', cnt(d.scorecard)],
+    ['Journal entries', nonEmpty(d.journal)],
+    ['Day notes', nonEmpty(d.notes)],
+    ['Days with tasks', cnt(d.tasks)],
+    ['Tracking from', d.startDate || '—'],
+  ];
+}
+function currentDataForSummary() {
+  const o = {};
+  BACKUP_JSON_KEYS.forEach(k => { try { o[k] = JSON.parse(localStorage.getItem(k)); } catch(e) {} });
+  o.startDate = localStorage.getItem('startDate');
+  return o;
+}
+
+let pendingRestore = null;
+function previewRestore(input) {
+  const f = input.files && input.files[0];
+  input.value = '';
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => {
+    let b;
+    try { b = JSON.parse(r.result); } catch(e) { b = null; }
+    if (!b || b.app !== 'anchor-system' || !b.data || typeof b.data !== 'object' || Array.isArray(b.data.anchors) === false) {
+      alert('This does not look like an Anchor backup file. Nothing was changed.');
+      return;
+    }
+    pendingRestore = b;
+    const cur = backupSummary(currentDataForSummary()), inc = backupSummary(b.data);
+    const rows = cur.map((c,i) => `<tr><td>${c[0]}</td><td>${esc(String(c[1]))}</td><td>${esc(String(inc[i][1]))}</td></tr>`).join('');
+    closeModal();
+    const el = document.createElement('div');
+    el.className = 'overlay'; el.id = 'modal';
+    el.onclick = e => { if (e.target === el) closeModal(); };
+    el.innerHTML = `<div class="modal">
+      <h2>Restore from backup?</h2>
+      <p style="font-size:14px;color:#666;margin-bottom:10px">Backup made ${esc(String(b.exportedAt||'unknown').slice(0,16).replace('T',' '))}. Everything on this device will be <b>replaced</b> by the backup:</p>
+      <table id="restore-preview" style="width:100%;font-size:14px;border-collapse:collapse;margin-bottom:14px">
+        <tr style="text-align:left;color:#888"><th>&nbsp;</th><th>Now</th><th>Backup</th></tr>${rows}</table>
+      <p style="font-size:13px;color:#888;margin-bottom:10px">Tip: download a backup of the current data first if unsure.</p>
+      <button class="btn-save" id="restore-confirm" onclick="confirmRestore()">Replace my data</button>
+      <button class="btn-cancel" onclick="pendingRestore=null;closeModal()">Cancel</button>
+    </div>`;
+    document.body.appendChild(el);
+  };
+  r.readAsText(f);
+}
+
+function confirmRestore() {
+  const b = pendingRestore; if (!b) return;
+  const d = b.data;
+  BACKUP_JSON_KEYS.forEach(k => {
+    if (d[k] !== undefined && d[k] !== null) localStorage.setItem(k, JSON.stringify(d[k]));
+    else localStorage.removeItem(k);
+  });
+  BACKUP_TEXT_KEYS.forEach(k => {
+    if (typeof d[k] === 'string') localStorage.setItem(k, d[k]);
+    else localStorage.removeItem(k);
+  });
+  pendingRestore = null;
+  location.reload();
 }
 
 function saveStartDate(val) { startDate=val||null; save(); }
